@@ -1730,7 +1730,9 @@
       // ═══ [11] RECOVERY / RE-RESOLVE ══════════════════════════════════
       // Resolved stream URLs expire in minutes. Without this, a long pause or
       // a slow episode ends as a black screen with error 905.
-      var RECOVERABLE = { 100: 1, 101: 1, 104: 1, 110: 1, 315: 1, 905: 1 };
+      // 301 is a segment the network never delivered: one CDN stall, and a
+      // fresh load resumes where it stopped.
+      var RECOVERABLE = { 100: 1, 101: 1, 104: 1, 110: 1, 301: 1, 315: 1, 905: 1 };
       // DetailedErrorCode.APP — a throw out of receiver code, not a media fault.
       var APP_ERROR_CODE = 900;
       var rr = { episodeId: "", n: 0, at: 0 };
