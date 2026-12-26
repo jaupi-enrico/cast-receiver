@@ -90,9 +90,13 @@
         position: absolute;
         top: 0; right: 0; bottom: 0; left: 0;
         opacity: 0;
-        transition: opacity 0.35s ease;
+        /* Hidden, not merely transparent: a layer at opacity 0 is still
+           composited over the video and its animations still tick, which a
+           gen-1 pays for during the whole film. The visibility flip waits for
+           the fade-out to finish. */
+        visibility: hidden;
+        transition: opacity 0.35s ease, visibility 0s linear 0.35s;
       }
-      .layer.on { opacity: 1; }
 
       /* ─── Backdrop ─────────────────────────────────────────────────── */
       #l-backdrop { background: #000; }
@@ -134,9 +138,9 @@
         border: 4px solid rgba(255, 255, 255, 0.15);
         border-top-color: #e50914;
         border-radius: 50%;
-        animation: spin 0.9s linear infinite;
         margin-bottom: 26px;
       }
+      #ui[data-phase="IDLE"] .spinner { animation: spin 0.9s linear infinite; }
       @keyframes spin { to { transform: rotate(360deg); } }
 
       /* ─── Metadata (loading / resolving / paused) ──────────────────── */
@@ -152,7 +156,7 @@
         margin-right: 34px;
         box-shadow: 0 10px 34px rgba(0, 0, 0, 0.7);
       }
-      #m-text { max-width: 62%; }
+      #m-text { max-width: 62%; overflow-wrap: break-word; }
       #m-kicker {
         font-size: 15px;
         letter-spacing: 2px;
@@ -164,12 +168,27 @@
       #m-title {
         font-size: 46px;
         font-weight: 700;
-        line-height: 1.1;
+        line-height: 1.15;
+        /* The block is bottom-aligned, so an unclamped title grows upwards
+           and off the top of the screen. max-height (3 lines) is not
+           redundant: Chrome 70 drops the clamp when the text is laid out
+           again, e.g. going from loading to paused. */
+        max-height: 159px;
+        overflow: hidden;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
       }
       #m-sub {
         font-size: 22px;
         color: rgba(255, 255, 255, 0.8);
         margin-top: 10px;
+        line-height: 1.25;
+        max-height: 55px;
+        overflow: hidden;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
       }
       #m-desc {
         font-size: 17px;
@@ -252,8 +271,13 @@
         font-size: 22px;
         font-weight: 700;
         margin-top: 4px;
+        line-height: 1.25;
+        max-height: 55px;
         overflow: hidden;
-        max-height: 58px;
+        overflow-wrap: break-word;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
       }
       #un-count {
         font-size: 15px;
@@ -368,15 +392,26 @@
 
       #ui[data-phase="ERROR"] #l-error {
         opacity: 1;
+        visibility: visible;
+        transition-delay: 0s;
       }
 
       /* PLAYING shows nothing at all, except the 4s transient info bar. */
-      #ui[data-bar="1"] #l-bar { opacity: 1; }
-      #ui[data-toast="1"] #l-toast { opacity: 1; }
+      #ui[data-bar="1"] #l-bar,
+      #ui[data-toast="1"] #l-toast,
+      #ui[data-skip="1"] #l-skip {
+        opacity: 1;
+        visibility: visible;
+        transition-delay: 0s;
+      }
+      /* The up-next card carries its own countdown and sits where the bar's
+         right end is; the Skip button moves up out of the bar's way. */
+      #ui[data-phase="UPNEXT"] #l-bar { opacity: 0; }
+      #ui[data-phase="PAUSED"] #l-skip,
+      #ui[data-bar="1"] #l-skip { padding-bottom: 122px; }
       /* Skip Intro/Recap/Credits/Preview — like the info bar, this overlays
          PLAYING/PAUSED without being a phase of its own: [9] toggles this
          attribute rather than setPhase(), so it can coexist with either. */
-      #ui[data-skip="1"] #l-skip { opacity: 1; }
 
       /* PAUSED originally hid the backdrop so the frozen video frame would
          show through — but #l-backdrop is an opaque black layer, so the frame
@@ -478,7 +513,9 @@
       var HLS_CONTENT_TYPE = "application/x-mpegurl";
 
       var MAX_SEASON_SCAN = 20;
-      var MAX_EPISODES = 500;
+      // Entries are ~100 bytes each. 500 was too few: long-running anime pass
+      // 1000 episodes, and one cast beyond the cap had no "next" at all.
+      var MAX_EPISODES = 2000;
       var FETCH_TIMEOUT_MS = 8000;
 
       var cf = cast.framework;
@@ -600,7 +637,10 @@
       function str(v, d) {
         return typeof v === "string" && v ? v : d || "";
       }
+      // null and "" mean "absent" in the contract, but Number() makes both 0 —
+      // which turned an unknown episodeIndex into "the first episode".
       function num(v, d) {
+        if (v === null || v === undefined || v === "") return d;
         var n = Number(v);
         return isFinite(n) ? n : d;
       }
@@ -669,7 +709,26 @@
         }, TOAST_MS);
       }
 
+      // TMDB artwork arrives as /original/, often 3840x2160: ~33MB once decoded,
+      // on a 512MB device that is also decoding video. Ask for a size that
+      // matches what is drawn.
+      function sizedImage(url, size) {
+        return (url || "").replace(
+          /(\/\/image\.tmdb\.org\/t\/p\/)original\//,
+          "$1" + size + "/"
+        );
+      }
+
+      // A dead artwork URL must not leave an empty, shadowed box behind.
+      ["bd-img", "m-poster"].forEach(function (id) {
+        el[id].addEventListener("error", function () {
+          el[id].style.display = "none";
+          el[id].setAttribute("data-dead", el[id].getAttribute("src") || "");
+        });
+      });
+
       function setImage(node, url) {
+        if (url && node.getAttribute("data-dead") === url) return;
         if (url) {
           if (node.getAttribute("src") !== url) node.setAttribute("src", url);
           // Must be an explicit value: these nodes are `display:none` in the
@@ -695,9 +754,21 @@
         }
         el["m-sub"].textContent = sub;
         el["m-desc"].textContent = ctx.description || "";
-        setImage(el["m-poster"], ctx.poster);
-        setImage(el["bd-img"], ctx.backdrop || ctx.poster);
+        setImage(el["m-poster"], sizedImage(ctx.poster, "w500"));
+        setImage(el["bd-img"], sizedImage(ctx.backdrop || ctx.poster, "w1280"));
       }
+
+      // The layout is drawn in px for a 1280x720 page, which is what a gen-1/2
+      // gives us. Other devices report 960x540, 1920x1080 or more, where the
+      // same px would overflow or shrink to unreadable — so scale the whole
+      // overlay. At 1280x720 nothing is set at all.
+      function fitUi() {
+        var scale = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+        if (!(scale > 0)) return;
+        el.ui.style.zoom = Math.abs(scale - 1) < 0.01 ? "" : String(scale);
+      }
+      fitUi();
+      window.addEventListener("resize", fitUi);
 
       function showError(message, hint, code) {
         el["e-msg"].textContent = message;
@@ -806,6 +877,9 @@
           if (Array.isArray(cd.episodes)) {
             c.episodes = cd.episodes.slice(0, MAX_EPISODES);
             c.episodeIndex = num(cd.episodeIndex, -1);
+            // Past the end: the sender truncated its list before the current
+            // episode. Fall through to -1, which makes ensureQueue() fetch.
+            if (!c.episodes[c.episodeIndex]) c.episodeIndex = -1;
             if (c.episodeIndex < 0 && c.episodeId) {
               c.episodeIndex = indexOfEpisode(c.episodes, c.episodeId);
             }
@@ -827,7 +901,7 @@
         if (!c.showTitle) c.showTitle = "Streamio";
 
         ctx = c;
-        queueState = { loaded: c.episodes.length > 0, promise: null };
+        queueState = { loaded: c.episodeIndex >= 0, promise: null };
 
         // First LOAD that carries an apiBase is also the first moment the
         // buffered boot logs from [1] have somewhere to go.
@@ -925,12 +999,43 @@
       // Must match CAST_PROXY_PREFIX in routes/content.router.ts character for
       // character — the receiver has no page origin, so a mismatch means the
       // master manifest loads and every segment 404s.
-      function proxied(raw) {
+      //
+      // `referer` is the Referer a resolver says its CDN insists on; the proxy
+      // takes it as `ref=`, ahead of `url=` (castProxyUrl() in the web sender).
+      function proxied(raw, referer) {
         // No base means no backend was ever supplied; hand back the URL
         // untouched rather than building "https%3A%2F%2F…" and failing with
         // an error that names nothing.
         if (!ctx.castProxyBase) return raw;
-        return ctx.castProxyBase + encodeURIComponent(raw);
+        var base = ctx.castProxyBase;
+        if (referer) {
+          base = base.replace(/url=$/, "ref=" + encodeURIComponent(referer) + "&url=");
+        }
+        return base + encodeURIComponent(raw);
+      }
+
+      function refererOf(data) {
+        var headers = get(data, "headers", null);
+        if (!headers || typeof headers !== "object") return "";
+        var keys = Object.keys(headers);
+        for (var i = 0; i < keys.length; i++) {
+          var v = str(headers[keys[i]], "");
+          if (keys[i].toLowerCase() === "referer" && /^https?:\/\//i.test(v)) return v;
+        }
+        return "";
+      }
+
+      // Lowercased path of the actual media URL, looking inside the cast-proxy
+      // wrapper. The extension has to be read from here: in the wrapped form
+      // it is followed by "%3F", and a query string may mention any other one.
+      function mediaPath(url) {
+        try {
+          var u = new URL(url);
+          var inner = u.pathname.indexOf("cast-proxy") !== -1 && u.searchParams.get("url");
+          return (inner ? new URL(inner) : u).pathname.toLowerCase();
+        } catch {
+          return "";
+        }
       }
 
       // ═══ [7] LOAD NORMALIZATION ══════════════════════════════════════
@@ -967,13 +1072,21 @@
         //    they are shipped separately and app builds already on phones are
         //    not, so the receiver canonicalizes whatever it is handed and this
         //    rewrite stays the authority.
+        var path = mediaPath(url);
+        var isPlaylist = /\.m3u8$/.test(path);
+        // A declared video/* is believed: both senders only send it for a
+        // progressive file, and through the proxy there may be no extension
+        // to confirm it. (video/mp2t is an HLS segment type, not a file.)
+        var looksProgressive =
+          !isPlaylist &&
+          (/\.(mp4|m4v|webm|mov)$/.test(path) ||
+            (type.indexOf("video/") === 0 && type !== "video/mp2t"));
+
         var looksHls =
           type.indexOf("mpegurl") !== -1 ||
           url.indexOf(".m3u8") !== -1 ||
           url.indexOf("cast-proxy") !== -1 ||
           url.indexOf("type=video") !== -1;
-
-        var looksProgressive = /\.(mp4|m4v|webm|mov)(\?|$)/i.test(url);
 
         if (looksHls && !looksProgressive) {
           media.contentType = HLS_CONTENT_TYPE;
@@ -987,7 +1100,7 @@
         //    Streamio's upstream (vixcloud) serves MPEG-2 TS segments.
         //    For DEMUXED streams (StreamingCommunity: separate audio + video
         //    renditions) CAF cannot auto-detect the format and rejects every
-        //    segment with error 315 (HLS_SEGMENT_PARSING) → 905 LOAD_FAILED
+        //    segment with error 315 (HLS_NETWORK_INVALID_SEGMENT) → 905 LOAD_FAILED
         //    — "connects to the TV, video never plays". Muxed streams
         //    (AnimeUnity) auto-detect fine, and these hints match them too,
         //    so we set them by default.
@@ -1047,11 +1160,13 @@
         var tracks = [];
         for (var i = 0; i < subs.length; i++) {
           var s = subs[i];
+          if (!s) continue;
           var srcUrl = str(s.url, "") || str(s.file, "") || str(s.src, "");
           if (!srcUrl) continue;
           // Track ids must be unique positive integers; 0 is not a valid
-          // activeTrackId.
-          var t = new messages.Track(tracks.length + 1, messages.TrackType.TEXT);
+          // activeTrackId. Numbered by position in `subs`, skipped entries
+          // included, so that defaultTrackId() names the same track.
+          var t = new messages.Track(i + 1, messages.TrackType.TEXT);
           t.trackContentId = srcUrl;
           t.trackContentType = "text/vtt";
           t.subtype = messages.TextTrackType.SUBTITLES;
@@ -1064,7 +1179,8 @@
 
       function defaultTrackId(subs) {
         for (var i = 0; i < subs.length; i++) {
-          if (subs[i] && (subs[i].default || subs[i].initialDefault)) return i + 1;
+          var s = subs[i];
+          if (s && (s.url || s.file || s.src) && (s.default || s.initialDefault)) return i + 1;
         }
         return -1;
       }
@@ -1129,10 +1245,37 @@
       // is version-dependent; if it does, re-running applyCustomData on a
       // request that carries no customData would wipe the session context
       // mid-recovery. The request is already normalized either way.
-      var selfInitiatedLoad = false;
+      //
+      // Matched by URL, not by a "we are loading" flag: our load can take many
+      // seconds, and a new title cast in that window is not ours — treating it
+      // as such played it unnormalized under the previous title's context.
+      var selfLoadUrl = "";
+      function isOwnLoad(req) {
+        return !!(selfLoadUrl && req.media && req.media.contentId === selfLoadUrl);
+      }
+
+      // Everything between "decide to play X" and "X is loading" is async, and
+      // the user can cast, pick an episode or stop meanwhile. Each of those
+      // bumps loadGen; async work checks it still holds the current one before
+      // acting, so a late answer can never play over what was asked for since.
+      //
+      // awaitingStream covers the part before the LOAD is issued. Until then
+      // the player is still reporting on the *outgoing* stream, whose status
+      // and errors must not be read as the incoming one's.
+      var loadGen = 0;
+      var awaitingStream = false;
+      function beginStream() {
+        awaitingStream = true;
+        return ++loadGen;
+      }
+      function abandonStream() {
+        loadGen += 1;
+        awaitingStream = false;
+        switching = false;
+      }
 
       player.setMessageInterceptor(messages.MessageType.LOAD, function (req) {
-        if (selfInitiatedLoad) return req;
+        if (isOwnLoad(req)) return req;
 
         // Last-resort guard. CAF turns any throw out of this interceptor into
         // error 905 ("connects to the TV, nothing plays"), which is an
@@ -1141,6 +1284,9 @@
         try {
           // A sender-initiated load resets the session context and any
           // in-flight recovery/up-next/skip-segment state.
+          abandonStream();
+          trackChoice = { audio: null, text: null };
+          choicePending = false;
           suppressHlsHints = false;
           resetRecovery();
           startPositionAt(req.currentTime);
@@ -1176,6 +1322,10 @@
         // Deliberately lazy — this runs shortly before the episode ends, not
         // at load, so a 10-season show doesn't mean 10 serial fetches on a
         // gen-1 the moment you press cast.
+        //
+        // A new title may be cast before this answers; its context must not
+        // receive this one's episodes.
+        var owner = ctx;
         queueState.promise = fetchJsonRetry(
           api("/api/shows/" + encodeURIComponent(ctx.showId))
         )
@@ -1185,6 +1335,7 @@
             return collectSeasons(seasons, 0, []);
           })
           .then(function (list) {
+            if (ctx !== owner) return [];
             ctx.episodes = list.slice(0, MAX_EPISODES);
             ctx.episodeIndex = indexOfEpisode(ctx.episodes, ctx.episodeId);
             queueState.loaded = true;
@@ -1196,9 +1347,12 @@
             return ctx.episodes;
           })
           .catch(function (err) {
-            queueState.loaded = true;
+            if (ctx !== owner) return [];
             queueState.promise = null;
+            // Only a 403 is final. After a network blip, stay unloaded so the
+            // end of the stream gets another try instead of autoplay dying.
             if (err && err.status === 403) {
+              queueState.loaded = true;
               ctx.autoplayNext = false;
               toast("Autoplay unavailable for this title");
               rlog("[R][queue] 403 — autoplay disabled");
@@ -1256,6 +1410,19 @@
         return ctx.episodes[ctx.episodeIndex + 1] || null;
       }
 
+      // Move to the episode after the current one, fetching the queue if need
+      // be. Several things can ask at once (the stream ending while a Skip is
+      // being handled); the generation check makes the second a no-op rather
+      // than a second step forward.
+      function advanceToNext(otherwise) {
+        var gen = loadGen;
+        ensureQueue().then(function () {
+          if (gen !== loadGen) return;
+          if (nextEpisode()) playEpisodeAt(ctx.episodeIndex + 1, 0);
+          else if (otherwise) otherwise();
+        });
+      }
+
       function episodeLabelOf(ep) {
         if (!ep) return "";
         return "S" + get(ep, "s", "?") + "E" + get(ep, "e", "?");
@@ -1263,8 +1430,9 @@
 
       // Resolve a playable, proxy-wrapped stream for one episode/movie id.
       // `serverOffset` rotates the server choice — a genuinely dead server
-      // never recovers by being retried.
-      function resolveStream(playbackId, contentType, serverOffset) {
+      // never recovers by being retried. `fresh` skips the backend's own cache
+      // of resolved URLs, which after a failure would just return the dead one.
+      function resolveStream(playbackId, contentType, serverOffset, fresh) {
         var offset = serverOffset || 0;
         var qs =
           "/api/episodes/" +
@@ -1295,11 +1463,11 @@
             "[R][queue] servers n=" + servers.length,
             "pick=" + (str(order[0].name, "") || str(order[0].server, "?"))
           );
-          return tryServers(playbackId, contentType, order, 0);
+          return tryServers(playbackId, contentType, order, 0, fresh);
         });
       }
 
-      function tryServers(playbackId, contentType, order, i) {
+      function tryServers(playbackId, contentType, order, i, fresh) {
         if (i >= order.length || i >= 3) {
           return Promise.reject(new Error("no server resolved"));
         }
@@ -1307,7 +1475,8 @@
           "/api/episodes/" +
           encodeURIComponent(playbackId) +
           "/video?contentType=" +
-          encodeURIComponent(contentType);
+          encodeURIComponent(contentType) +
+          (fresh ? "&fresh=1" : "");
 
         return fetchJson(api(qs), {
           method: "POST",
@@ -1328,6 +1497,7 @@
             return {
               url: raw,
               type: str(get(data, "type", ""), ""),
+              referer: refererOf(data),
               subtitles: get(data, "subtitles", null) || get(data, "captions", []),
               serverName:
                 str(order[i].name, "") || str(order[i].server, "")
@@ -1335,8 +1505,71 @@
           })
           .catch(function (err) {
             if (err && err.status === 403) throw err;
-            return tryServers(playbackId, contentType, order, i + 1);
+            return tryServers(playbackId, contentType, order, i + 1, fresh);
           });
+      }
+
+      // ── The viewer's audio/subtitle choice ──
+      // Every LOAD starts on the manifest's default audio and the default
+      // subtitle, so a recovery or the next episode used to undo whatever had
+      // been picked. Only explicit picks are remembered (SET_AUDIO_TRACK /
+      // SET_SUBTITLE, see [12]); null means "never picked, use the default".
+      // Kept as name + language because ids don't survive a new load. A sender
+      // LOAD starts over: the sender states what it wants itself.
+      var trackChoice = { audio: null, text: null };
+      var choicePending = false;
+
+      function describeTrack(list, id) {
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].id === id) return { name: list[i].name, lang: list[i].lang };
+        }
+        return null;
+      }
+
+      // Same name and language first (two tracks can share a language, e.g.
+      // full and forced subtitles), then language alone.
+      function matchTrack(list, want) {
+        var wanted = want.lang.toLowerCase();
+        var byLang = -1;
+        for (var i = 0; i < list.length; i++) {
+          var same = list[i].lang.toLowerCase() === wanted;
+          if (same && want.name && list[i].name === want.name) return list[i].id;
+          if (same && byLang === -1 && wanted && wanted !== "und") byLang = list[i].id;
+        }
+        return byLang;
+      }
+
+      function textTracks(media) {
+        return ((media && media.tracks) || [])
+          .filter(function (t) {
+            return !t.type || t.type === messages.TrackType.TEXT;
+          })
+          .map(function (t) {
+            return { id: t.trackId, name: str(t.name, ""), lang: str(t.language, "") };
+          });
+      }
+
+      // Audio renditions are only known once the manifest is parsed, so this
+      // runs at PLAYER_LOAD_COMPLETE, and again on PLAYING in case the list
+      // wasn't there yet. Switches only on a real difference: on a gen-1 a
+      // switch means a rebuffer.
+      function applyTrackChoice() {
+        if (!choicePending || awaitingStream) return;
+        try {
+          if (trackChoice.audio) {
+            var list = audioTracks();
+            if (!list.length) return; // not known yet; stay pending
+            var id = matchTrack(list, trackChoice.audio);
+            if (id !== -1 && id !== activeAudioTrackId()) {
+              player.getAudioTracksManager().setActiveById(id);
+              rlog("[R][tracks] audio restored", trackChoice.audio.lang);
+            }
+          }
+          choicePending = false;
+        } catch (e) {
+          choicePending = false;
+          rlog("[R][tracks] restore failed:", String(e && e.message));
+        }
       }
 
       // Builds and issues a LOAD from the receiver side. Goes through the same
@@ -1344,11 +1577,13 @@
       // a sender-initiated one can never diverge.
       function loadStream(stream, positionSeconds) {
         var media = new messages.MediaInformation();
-        media.contentId = proxied(stream.url);
+        media.contentId = proxied(stream.url, stream.referer);
         media.contentUrl = media.contentId;
-        media.contentType = /^video\//i.test(stream.type || "")
-          ? String(stream.type).toLowerCase()
-          : HLS_CONTENT_TYPE;
+        var streamType = String(stream.type || "").toLowerCase();
+        if (/^video\//.test(streamType)) media.contentType = streamType;
+        else if (!/mpegurl|hls/.test(streamType) && /\.(mp4|m4v)$/.test(mediaPath(stream.url))) {
+          media.contentType = "video/mp4";
+        } else media.contentType = HLS_CONTENT_TYPE;
         media.streamType = messages.StreamType.BUFFERED;
         media.metadata = buildMetadata();
 
@@ -1358,7 +1593,7 @@
             return {
               label: s.label,
               lang: s.lang,
-              url: srcUrl ? proxied(srcUrl) : "",
+              url: srcUrl ? proxied(srcUrl, stream.referer) : "",
               default: s.default || s.initialDefault
             };
           });
@@ -1370,15 +1605,27 @@
         req.currentTime = Math.max(0, Math.floor(num(positionSeconds, 0)));
 
         normalizeLoad(req);
-        selfInitiatedLoad = true;
+        if (trackChoice.text) {
+          if (trackChoice.text.off) req.activeTrackIds = [];
+          else {
+            var textId = matchTrack(textTracks(media), trackChoice.text);
+            if (textId !== -1) req.activeTrackIds = [textId];
+          }
+        }
+        choicePending = !!trackChoice.audio;
+        var ownUrl = media.contentId;
+        selfLoadUrl = ownUrl;
+        awaitingStream = false;
         return player.load(req).then(
           function (r) {
-            selfInitiatedLoad = false;
+            if (selfLoadUrl === ownUrl) selfLoadUrl = "";
             return r;
           },
           function (err) {
-            selfInitiatedLoad = false;
-            throw err;
+            if (selfLoadUrl === ownUrl) selfLoadUrl = "";
+            // Tagged, because a stream that won't load is worth another server
+            // while a stream that can't be resolved at all may not be.
+            throw { loadFailed: true, message: "load failed", error: err };
           }
         );
       }
@@ -1405,6 +1652,8 @@
         var ep = ctx.episodes[index];
         if (!ep) return Promise.reject(new Error("no such episode"));
 
+        var gen = beginStream();
+        cancelUpNext();
         switching = true;
         switchingSince = Date.now();
         setPhase("RESOLVING");
@@ -1417,6 +1666,7 @@
         ctx.episodeLabel = episodeLabelOf(ep);
         ctx.contentType = "episode";
         ctx.subtitles = [];
+        ctx.durationSeconds = null; // was the previous episode's
         resetRecovery();
         startPositionAt(startAt);
         resetSkipSegmentState();
@@ -1435,15 +1685,22 @@
 
         return resolveStream(ctx.episodeId, "episode", 0)
           .then(function (stream) {
+            if (gen !== loadGen) return null;
             ctx.serverName = stream.serverName || ctx.serverName;
             return loadStream(stream, startAt || 0);
           })
           .then(function () {
-            switching = false;
+            if (gen === loadGen) switching = false;
           })
           .catch(function (err) {
+            if (gen !== loadGen) return;
             switching = false;
-            rlog("[R][queue] play failed", String(err && err.message));
+            awaitingStream = false;
+            rlog("[R][queue] play failed", describeFailure(err));
+            if (err && err.loadFailed) {
+              recover(905);
+              return;
+            }
             showError(
               "Couldn't start " + ctx.episodeLabel,
               "No working server for this episode.",
@@ -1516,8 +1773,9 @@
           qs += "&season=" + encodeURIComponent(ctx.seasonNumber);
           qs += "&episode=" + encodeURIComponent(ctx.episodeNumber);
         }
-        var durMs = Math.round(num(player.getDurationSec(), 0) * 1000) ||
-          Math.round(num(ctx.durationSeconds, 0) * 1000);
+        // Not player.getDurationSec(): this runs before the new stream loads,
+        // so the player would answer with the previous title's length.
+        var durMs = Math.round(num(ctx.durationSeconds, 0) * 1000);
         if (durMs > 0) qs += "&durationMs=" + durMs;
 
         skipSegmentsInFlight[key] = true;
@@ -1639,10 +1897,8 @@
 
         if ((seg.type === "credits" || seg.type === "preview") && seg.runsToEnd) {
           if (ctx.contentType === "episode" && ctx.autoplayNext && canResolve()) {
-            ensureQueue().then(function () {
-              var ep = nextEpisode();
-              if (ep) playEpisodeAt(ctx.episodeIndex + 1, 0);
-              else player.seek(Math.max(0, Math.floor(player.getDurationSec())));
+            advanceToNext(function () {
+              player.seek(Math.max(0, Math.floor(player.getDurationSec())));
             });
           } else {
             player.seek(Math.max(0, Math.floor(player.getDurationSec())));
@@ -1660,6 +1916,31 @@
 
       function cancelUpNext() {
         upNext = { armed: false, ep: null, firesAt: 0, prefetched: false };
+      }
+
+      // Cancel *and* take the card down. Leaving the phase at UPNEXT would
+      // strand a card on screen counting down to nothing.
+      function dismissUpNext() {
+        cancelUpNext();
+        if (phase !== "UPNEXT") return;
+        if (player.getPlayerState() === messages.PlayerState.PAUSED) {
+          renderMeta("Paused");
+          setPhase("PAUSED");
+        } else setPhase("PLAYING");
+      }
+
+      // The countdown follows the playhead, not the wall clock: pausing,
+      // buffering or seeking back while the card is up used to let the timer
+      // run out anyway and cut to the next episode mid-scene.
+      function syncUpNext(current, duration) {
+        if (!upNext.armed || !duration || duration <= 0 || current <= 0) return;
+        var remaining = Math.max(0, duration - current);
+        if (remaining > ctx.upNextSeconds + 2) {
+          rlog("[R][upnext] seeked away, cancelled");
+          dismissUpNext();
+          return;
+        }
+        upNext.firesAt = Date.now() + remaining * 1000;
       }
 
       function considerUpNext(current, duration) {
@@ -1723,7 +2004,7 @@
         cancelUpNext();
         rlog("[R][upnext] fire ep=" + episodeLabelOf(ep));
         var idx = indexOfEpisode(ctx.episodes, str(ep.id, ""));
-        if (idx === -1) return;
+        if (idx === -1) { dismissUpNext(); return; }
         playEpisodeAt(idx, 0);
       }
 
@@ -1732,15 +2013,28 @@
       // a slow episode ends as a black screen with error 905.
       // 301 is a segment the network never delivered: one CDN stall, and a
       // fresh load resumes where it stopped.
-      var RECOVERABLE = { 100: 1, 101: 1, 104: 1, 110: 1, 301: 1, 315: 1, 905: 1 };
+      // The rest are the other ways an expired or stalled URL shows up, by which
+      // request happened to hit it: 103/300 network, 311/312 master/variant
+      // playlist, 313/314 AES key, 315/316 bad segment (an error page, or the
+      // wrong container hint), 411/412 unparseable playlist. 102 is a decode
+      // error, which another server's encode may not have.
+      var RECOVERABLE = {
+        100: 1, 101: 1, 102: 1, 103: 1, 104: 1, 110: 1,
+        300: 1, 301: 1, 311: 1, 312: 1, 313: 1, 314: 1, 315: 1, 316: 1,
+        411: 1, 412: 1, 905: 1
+      };
+      // Not failures of the stream: artwork that didn't load, and a load that
+      // was replaced by a newer one.
+      var IGNORED_ERRORS = { 903: 1, 904: 1 };
       // DetailedErrorCode.APP — a throw out of receiver code, not a media fault.
       var APP_ERROR_CODE = 900;
-      var rr = { episodeId: "", n: 0, at: 0 };
+      var rr = { episodeId: "", n: 0 };
+      var ownStopAt = 0; // see interceptCommand("STOP") in [13]
       var lastGoodPosition = 0;
       var playingSince = 0;
 
       function resetRecovery() {
-        rr = { episodeId: "", n: 0, at: 0 };
+        rr = { episodeId: "", n: 0 };
         suppressHlsHints = false;
       }
 
@@ -1755,6 +2049,11 @@
       }
 
       function recover(code) {
+        // Collapse error storms — CAF can fire ERROR several times per failure,
+        // then MEDIA_FINISHED. While a replacement is being resolved they are
+        // all about the stream already being replaced. (This was a 3s window,
+        // which also swallowed a retry that failed quickly.)
+        if (awaitingStream) return;
         if (!canResolve()) {
           showError(
             "Playback stopped",
@@ -1765,11 +2064,8 @@
         }
 
         var playbackId = ctx.episodeId || ctx.showId;
-        if (rr.episodeId !== playbackId) rr = { episodeId: playbackId, n: 0, at: 0 };
+        if (rr.episodeId !== playbackId) rr = { episodeId: playbackId, n: 0 };
 
-        var now = Date.now();
-        // Collapse error storms — CAF can fire ERROR several times per failure.
-        if (now - rr.at < 3000) return;
         if (rr.n >= MAX_RECOVER_ATTEMPTS) {
           // Name the action that actually works. Once CAF's pipeline has gone
           // bad, every load on this page can keep failing on a stream that is
@@ -1786,7 +2082,9 @@
         }
 
         rr.n += 1;
-        rr.at = now;
+        var gen = beginStream();
+        switching = false;
+        cancelUpNext();
         var pos = lastGoodPosition;
 
         // The TS/MPEG2_TS hints are set unconditionally on the first try; they
@@ -1805,6 +2103,7 @@
         broadcast({ type: "RECOVERING", attempt: rr.n, positionSeconds: pos });
 
         setTimeout(function () {
+          if (gen !== loadGen) return;
           // Tear the failed playback down before retrying. A load issued on
           // top of a media element that has already errored is unreliable on
           // gen-1/2 hardware: on 2026-09-15 all three retries reached PLAYING
@@ -1813,24 +2112,30 @@
           // the receiver was reloaded. maxInactivity is an hour (see [16]), so
           // a stopped player can't take the session down with it.
           try {
+            ownStopAt = Date.now();
             player.stop();
           } catch (e) {
             /* nothing loaded yet — the first load failed before it started */
           }
-          resolveStream(playbackId, ctx.contentType, rr.n)
+          resolveStream(playbackId, ctx.contentType, rr.n, true)
             .then(function (stream) {
+              if (gen !== loadGen) return null;
               ctx.serverName = stream.serverName || ctx.serverName;
               return loadStream(stream, pos);
             })
             .catch(function (err) {
+              if (gen !== loadGen) return;
+              awaitingStream = false;
               rlog("[R][recover] failed", describeFailure(err));
-              showError(
-                "Stream unavailable",
-                "Couldn't re-resolve this stream.",
-                err && err.status === 403 ? "403" : code
-              );
+              if (err && err.status === 403) {
+                showError("Stream unavailable", "Couldn't re-resolve this stream.", "403");
+              } else {
+                // A Wi-Fi drop takes the API down along with the stream, so a
+                // failed resolve spends an attempt rather than all of them.
+                recover(code);
+              }
             });
-        }, RECOVER_BACKOFF[rr.n - 1] || 5000);
+        }, RECOVER_BACKOFF[rr.n - 1]);
       }
 
       // ═══ [12] CUSTOM NAMESPACE ═══════════════════════════════════════
@@ -1978,27 +2283,24 @@
           }
         } else if (type === "SET_AUTOPLAY") {
           ctx.autoplayNext = data.enabled !== false;
-          if (!ctx.autoplayNext) cancelUpNext();
+          if (!ctx.autoplayNext) dismissUpNext();
           toast(ctx.autoplayNext ? "Autoplay on" : "Autoplay off");
         } else if (type === "PLAY_EPISODE") {
           var idx = num(data.index, -1);
           if (idx < 0 && data.episodeId) {
             idx = indexOfEpisode(ctx.episodes, str(data.episodeId, ""));
           }
-          cancelUpNext();
-          if (idx >= 0) playEpisodeAt(idx, num(data.positionSeconds, 0));
+          if (ctx.episodes[idx]) playEpisodeAt(idx, num(data.positionSeconds, 0));
         } else if (type === "PLAY_NEXT_NOW") {
           if (upNext.armed) fireUpNext();
-          else {
-            ensureQueue().then(function () {
-              var ep = nextEpisode();
-              if (ep) playEpisodeAt(ctx.episodeIndex + 1, 0);
-            });
-          }
+          else advanceToNext();
         } else if (type === "CANCEL_UPNEXT") {
           cancelUpNextFromRemote();
         } else if (type === "SET_SUBTITLE") {
           var trackId = num(data.trackId, -1);
+          trackChoice.text = trackId > 0
+            ? describeTrack(textTracks(player.getMediaInformation()), trackId)
+            : { off: true };
           try {
             var ttm = player.getTextTracksManager();
             if (trackId > 0) ttm.setActiveByIds([trackId]);
@@ -2014,6 +2316,10 @@
           // language and let CAF match it.
           var audioId = num(data.trackId, -1);
           var lang = str(data.language, "");
+          var picked = audioId > 0
+            ? describeTrack(audioTracks(), audioId)
+            : lang ? { name: "", lang: lang } : null;
+          if (picked) trackChoice.audio = picked;
           try {
             var atm = player.getAudioTracksManager();
             if (audioId > 0) atm.setActiveById(audioId);
@@ -2030,9 +2336,8 @@
       // Shared by the CANCEL_UPNEXT message above and the Back key in [13] —
       // the two must never drift, since both mean the same thing to the user.
       function cancelUpNextFromRemote() {
-        cancelUpNext();
+        dismissUpNext();
         ctx.autoplayNext = false;
-        if (phase === "UPNEXT") setPhase("PLAYING");
         toast("Autoplay off");
       }
 
@@ -2215,9 +2520,7 @@
         if (activeSkipSegment) { performSkip(); return false; }
         if (upNext.armed) { fireUpNext(); return false; }
         if (ctx.contentType === "episode" && canResolve()) {
-          ensureQueue().then(function () {
-            if (nextEpisode()) playEpisodeAt(ctx.episodeIndex + 1, 0);
-          });
+          advanceToNext();
         }
         return false;
       }
@@ -2250,7 +2553,16 @@
       // device or TV which *does* send them shows up in the log rather than
       // being silently unhandled.
       interceptCommand("PAUSE", null);
-      interceptCommand("STOP", null);
+      // A stop has to stick: without this, one pressed while the next episode
+      // or a recovery was still resolving was undone seconds later by the load.
+      // CAF routes our own player.stop() through here too, hence the timestamp.
+      interceptCommand("STOP", function () {
+        if (Date.now() - ownStopAt < 1500) return true;
+        abandonStream();
+        cancelUpNext();
+        setPhase("IDLE");
+        return true;
+      });
       interceptCommand("SEEK", null);
 
       // ═══ [14] PLAYER EVENTS + TICKER ═════════════════════════════════
@@ -2258,8 +2570,12 @@
         var state = event.mediaStatus && event.mediaStatus.playerState;
         var P = messages.PlayerState;
 
+        // Still the outgoing stream talking — see beginStream() in [7].
+        if (awaitingStream) return;
+
         if (state === P.PLAYING) {
           if (!playingSince) playingSince = Date.now();
+          applyTrackChoice();
           if (phase !== "UPNEXT") {
             if (phase !== "PLAYING") flashBar();
             setPhase("PLAYING");
@@ -2293,6 +2609,10 @@
           }
         }
       });
+
+      if (cf.events.EventType.PLAYER_LOAD_COMPLETE) {
+        player.addEventListener(cf.events.EventType.PLAYER_LOAD_COMPLETE, applyTrackChoice);
+      }
 
       // What the player was doing when it failed. "code=100" with an empty
       // reason (MEDIA_UNKNOWN) is all the ERROR event says on its own, and it
@@ -2338,16 +2658,21 @@
       }
 
       // PlaybackConfig.manifestHandler — logs a master playlist's variants and
-      // whether this device claims it can decode each one. Returns the
-      // manifest untouched; see [16].
-      function logVariants(manifest) {
+      // whether this device claims it can decode each one, and drops those it
+      // can't. ABR picks on bandwidth alone, so on fast Wi-Fi a gen-1 (H.264,
+      // 1080p30 or 720p60 at most) climbs into a 4K, 1080p60 or HEVC rendition
+      // and dies there. If the device refuses every variant the manifest is
+      // left as it was: a doubtful answer must not take the only stream away.
+      function handleManifest(manifest) {
         try {
           if (typeof manifest !== "string" || manifest.indexOf("#EXT-X-STREAM-INF") === -1) {
             return manifest;
           }
           var lines = manifest.split("\n");
           var variants = [];
-          for (var i = 0; i < lines.length && variants.length < 12; i++) {
+          var refused = {};
+          var usable = 0;
+          for (var i = 0; i < lines.length; i++) {
             if (lines[i].indexOf("#EXT-X-STREAM-INF") !== 0) continue;
             var attr = lines[i];
             var bw = (/[:,]BANDWIDTH=(\d+)/.exec(attr) || [])[1] || "?";
@@ -2355,20 +2680,42 @@
             var fps = (/FRAME-RATE=([\d.]+)/.exec(attr) || [])[1] || "";
             var codecs = (/CODECS="([^"]*)"/.exec(attr) || [])[1] || "";
             var ok = "?";
-            if (codecs && res) {
+            if (res) {
               try {
                 var wh = res.split("x");
-                ok = context.canDisplayType("video/mp4", codecs,
+                // CODECS is optional in HLS; without it assume H.264 High, at
+                // the level that size needs.
+                var probe = codecs ||
+                  (Number(wh[1]) > 1088 ? "avc1.640033" : "avc1.640028");
+                ok = context.canDisplayType("video/mp4", probe,
                   Number(wh[0]), Number(wh[1]), fps ? Number(fps) : undefined) ? "ok" : "NO";
               } catch (e) { /* canDisplayType missing on this build */ }
+              if (ok === "NO") refused[i] = true;
+              else usable += 1;
             }
-            variants.push(bw + "/" + (res || "-") + (fps ? "@" + fps : "") +
+            if (variants.length < 12) variants.push(bw + "/" + (res || "-") + (fps ? "@" + fps : "") +
               "/" + (codecs || "-") + "/" + ok);
           }
           var audio = manifest.split("TYPE=AUDIO").length - 1;
-          rlog("[R][variants]", variants.join(" "), "audioRenditions=" + audio);
+          var dropping = usable > 0 ? Object.keys(refused).length : 0;
+          rlog("[R][variants]", variants.join(" "), "audioRenditions=" + audio,
+            "dropped=" + dropping);
+          if (!dropping) return manifest;
+
+          var kept = [];
+          var skipUri = false;
+          for (var j = 0; j < lines.length; j++) {
+            if (refused[j]) { skipUri = true; continue; }
+            // The variant's URI is the next line that isn't a tag or blank.
+            if (skipUri && lines[j].trim() && lines[j].charAt(0) !== "#") {
+              skipUri = false;
+              continue;
+            }
+            kept.push(lines[j]);
+          }
+          return kept.join("\n");
         } catch (e) {
-          /* diagnostics only — never let it touch the manifest */
+          rlog("[R][variants] left untouched:", String(e && e.message));
         }
         return manifest;
       }
@@ -2387,7 +2734,8 @@
         // 5-second "Playback error". Log it (see the window error handler for
         // the actual cause) and let the media speak for itself: if it really
         // is dead, MEDIA_FINISHED/IDLE reports that on its own.
-        if (code === APP_ERROR_CODE) return;
+        if (code === APP_ERROR_CODE || IGNORED_ERRORS[code]) return;
+        if (awaitingStream) return; // the stream already being replaced
 
         if (RECOVERABLE[code]) recover(code);
         else showError("Playback error", "This stream couldn't be played.", code);
@@ -2404,14 +2752,12 @@
           // The outgoing stream reaches its end *after* an up-next fire has
           // already started loading the next episode — ctx.episodeIndex is
           // advanced by then, so advancing again here would skip an episode.
-          if (switching) return;
+          if (switching || awaitingStream) return;
           // Safety net: if the duration was unknown the up-next card never
           // armed, so advance straight from the end of the stream.
           if (upNext.armed) { fireUpNext(); return; }
           if (ctx.autoplayNext && ctx.contentType === "episode" && canResolve()) {
-            ensureQueue().then(function () {
-              if (nextEpisode()) playEpisodeAt(ctx.episodeIndex + 1, 0);
-            });
+            advanceToNext();
           }
         }
       });
@@ -2424,7 +2770,13 @@
         var current = num(player.getCurrentTimeSec(), 0);
         var duration = num(player.getDurationSec(), 0) || ctx.durationSeconds || 0;
 
-        if ((playing || state === messages.PlayerState.PAUSED) && current > 0) {
+        // Only from media we are settled on. During an episode change the
+        // player still reports the outgoing episode's position, and a next
+        // episode that then failed to load was "resumed" at that offset.
+        if (
+          current > 0 && !switching && !awaitingStream &&
+          (phase === "PLAYING" || phase === "PAUSED" || phase === "UPNEXT")
+        ) {
           lastGoodPosition = current;
         }
 
@@ -2448,6 +2800,10 @@
         }
 
         if (playing) considerUpNext(current, duration);
+        if (playing || state === messages.PlayerState.PAUSED ||
+            state === messages.PlayerState.BUFFERING) {
+          syncUpNext(current, duration);
+        }
         tickUpNext();
         if (upNext.armed && Date.now() >= upNext.firesAt) fireUpNext();
         // Unlike up-next, the skip prompt is also offered while PAUSED — a
@@ -2510,14 +2866,23 @@
 
       // ═══ [16] BOOT ═══════════════════════════════════════════════════
       // Smart displays render their own touch controls under our overlay.
-      try {
-        var caps = context.getDeviceCapabilities();
-        if (caps && caps.touch_input_supported) {
-          el.ui.classList.add("touch");
-          rlog("[R][env] touch device — custom UI disabled");
+      // getDeviceCapabilities() answers null until the system is READY, which is
+      // only after context.start() — asked at boot it never found a display.
+      function detectTouch() {
+        try {
+          var caps = context.getDeviceCapabilities();
+          if (caps && caps.touch_input_supported) {
+            el.ui.classList.add("touch");
+            rlog("[R][env] touch device — custom UI disabled");
+          }
+        } catch {
+          /* getDeviceCapabilities is not available on every CAF build */
         }
-      } catch {
-        /* getDeviceCapabilities is not available on every CAF build */
+      }
+      try {
+        context.addEventListener(cf.system.EventType.READY, detectTouch);
+      } catch (e) {
+        rlog("[R][env] no READY event:", String(e && e.message));
       }
 
       // Feature detection. Anything logged as undefined here must already have
@@ -2578,7 +2943,7 @@
         pc.segmentRequestRetryLimit = 3;
         pc.manifestRequestRetryLimit = 3;
         pc.autoResumeDuration = 5;
-        pc.manifestHandler = logVariants;
+        pc.manifestHandler = handleManifest;
         options.playbackConfig = pc;
 
         context.start(options);

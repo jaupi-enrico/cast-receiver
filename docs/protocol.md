@@ -31,7 +31,7 @@ release across the three repos; removing or renaming one does.
 | `seasonNumber`, `episodeNumber`, `durationSeconds` | number \| null | Cosmetic. |
 | `serverName`, `serverIndex` | string / number | Which upstream server the sender was using. The receiver prefers it when re-resolving, then rotates through the rest. |
 | `subtitles` | array | See below. |
-| `episodes` | array | The receiver fetches the episode list itself from the API instead. Capped at 500. |
+| `episodes` | array | The receiver fetches the episode list itself from the API instead. Capped at 2000. A list that stops before the current episode counts as absent. |
 | `episodeIndex` | number | Located by matching `episodeId` against `episodes`. |
 | `autoplayNext` | boolean | `true`. Only `false` disables it. |
 | `upNextSeconds` | number | `20` — how long before the end the up-next card appears. |
@@ -70,13 +70,13 @@ Namespace: **`urn:x-cast:com.streamio.control`**
 | --- | --- | --- |
 | `HELLO` | — | Receiver replies with a `STATE`. Send it on connect. |
 | `SET_CONTEXT` | `{ customData }` | Re-applies the whole contract above without a new LOAD. |
-| `SET_QUEUE` | `{ episodes, episodeIndex? }` | Replaces the episode list (capped at 500). |
+| `SET_QUEUE` | `{ episodes, episodeIndex? }` | Replaces the episode list (capped at 2000). |
 | `SET_AUTOPLAY` | `{ enabled }` | Only `false` turns it off. Cancels an armed up-next. |
 | `PLAY_EPISODE` | `{ index }` or `{ episodeId }`, `positionSeconds?` | Jumps to an episode in the queue. |
 | `PLAY_NEXT_NOW` | — | Fires an armed up-next immediately, or resolves the next episode if none is armed. |
 | `CANCEL_UPNEXT` | — | Cancels the up-next **and** turns autoplay off. |
-| `SET_SUBTITLE` | `{ trackId }` | `trackId <= 0` clears all text tracks. |
-| `SET_AUDIO_TRACK` | `{ trackId }` or `{ language }` | Switches the audio rendition. `trackId` wins when both are present; `language` exists so a sender can ask for what it wants without holding an id that an episode change has invalidated. A no-op when the device can't enumerate the tracks — see `audioTracks` below. |
+| `SET_SUBTITLE` | `{ trackId }` | `trackId <= 0` clears all text tracks. Remembered (by name and language) across recovery and the receiver's own episode changes, until the next sender LOAD. |
+| `SET_AUDIO_TRACK` | `{ trackId }` or `{ language }` | Switches the audio rendition. `trackId` wins when both are present; `language` exists so a sender can ask for what it wants without holding an id that an episode change has invalidated. Remembered the same way. A no-op when the device can't enumerate the tracks — see `audioTracks` below. |
 | `SKIP_SEGMENT_NOW` | — | Runs the same action as pressing the on-screen Skip button (§5) if one is currently active; no-op otherwise. |
 
 ### Receiver → sender
@@ -123,8 +123,8 @@ All calls go to `apiBase`, with `?provider=` appended when a provider is known.
 | `GET /api/shows/:id` | Season list, when the receiver has to build the queue itself. |
 | `GET /api/seasons/:id/episodes` | The episode list (scans up to 20 seasons). |
 | `GET /api/episodes/:id/servers?contentType=` | Available servers for an episode/movie. |
-| `POST /api/episodes/:id/video?contentType=` body `{server}` | Resolving a playable URL. The response is coalesced `playlistUrl \|\| source \|\| url`, same as `buildPlayableUrl()` in watch.js. Non-`http(s)` sources (`blob:`, `data:`) are rejected — a Chromecast can't fetch them. |
-| `GET /api/cast-proxy?url=` | Every media and subtitle URL. Never bypass it: several upstreams pin CORS to their own origin or require headers a page can't set. |
+| `POST /api/episodes/:id/video?contentType=` body `{server}` | Resolving a playable URL. After a playback failure the receiver adds `&fresh=1`, so the backend doesn't answer with the cached URL that just died. A `Referer` in the response's `headers` is passed on to the proxy. The response is coalesced `playlistUrl \|\| source \|\| url`, same as `buildPlayableUrl()` in watch.js. Non-`http(s)` sources (`blob:`, `data:`) are rejected — a Chromecast can't fetch them. |
+| `GET /api/cast-proxy?[ref=&]url=` | Every media and subtitle URL. Never bypass it: several upstreams pin CORS to their own origin or require headers a page can't set. |
 | `GET /api/cast-log?ts=&msg=` | Remote logging — `[CAST-RECEIVER]` lines in the backend's container logs. A Chromecast has no visible console, so this is the primary way to diagnose "connects but won't play". |
 | `GET /api/intro-segments?...` | Skip Intro/Recap/Credits/Preview timestamps (§5), via [TheIntroDB](https://theintrodb.org). Provider-agnostic, ungated, fail-silent server-side — an unanswerable request just means no Skip button, never a blocked or delayed LOAD. |
 
@@ -153,7 +153,8 @@ Two backend requirements follow from hosting this receiver on a separate origin:
   media element, which cannot play a playlist, and the load fails ~13 seconds later as error
   **100** (`MEDIA_UNKNOWN`) — after which every further load on that receiver page fails the same
   way, so the recovery ladder burns all three attempts and the session ends on "Stream
-  unavailable". A progressive source is `video/mp4`, lowercase, for the same reason.
+  unavailable". A progressive source is `video/mp4`, lowercase, for the same reason, and
+  a declared `video/*` is taken at its word unless the URL is an `.m3u8`.
   `normalizeLoad()` rewrites whatever a sender sends to the canonical spelling, so a sender that
   gets it wrong is corrected rather than fatal — but senders must still send it correctly, since
   a receiver deployment can be older than they are.
